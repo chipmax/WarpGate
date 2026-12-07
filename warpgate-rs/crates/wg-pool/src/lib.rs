@@ -233,6 +233,74 @@ pub struct StickyEntry {
     pub expires_at: Instant,
 }
 
+/// Reactive pacing for Cloudflare account registration.
+///
+/// Cloudflare rate-limits bursts of new registrations from one IP
+/// (about six in a burst, answered with HTTP 429). Without pacing, every
+/// concurrent cold-create hammers the endpoint, deepens the limit, and
+/// fails instances that would have succeeded a minute later. When a 429
+/// is observed the whole pool cools down with exponential backoff
+/// (60s doubling to a 600s cap) and registration callers retry after it;
+/// a success clears the strike count. Fast path is untouched when
+/// Cloudflare is not limiting.
+#[derive(Debug, Default)]
+struct RegisterPacerState {
+    until: Option<Instant>,
+    strikes: u32,
+}
+
+#[derive(Debug, Default)]
+struct RegisterPacer {
+    state: tokio::sync::Mutex<RegisterPacerState>,
+}
+
+impl RegisterPacer {
+    fn cooldown_for(strikes: u32) -> Duration {
+        let shift = strikes.saturating_sub(1).min(4);
+        Duration::from_secs((60u64 << shift).min(600))
+    }
+
+    async fn pace(&self) {
+        loop {
+            let wait = {
+                let st = self.state.lock().await;
+                match st.until {
+                    Some(t) => t.saturating_duration_since(Instant::now()),
+                    None => return,
+                }
+            };
+            if wait.is_zero() {
+                return;
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn note_rate_limited(&self) -> Duration {
+        let mut st = self.state.lock().await;
+        st.strikes = st.strikes.saturating_add(1);
+        let cooldown = Self::cooldown_for(st.strikes);
+        st.until = Some(Instant::now() + cooldown);
+        cooldown
+    }
+
+    async fn note_success(&self) {
+        let mut st = self.state.lock().await;
+        st.strikes = 0;
+        st.until = None;
+    }
+}
+
+fn register_rate_limited(e: &wg_tunnel::RegisterError) -> bool {
+    match e {
+        wg_tunnel::RegisterError::Rejected(s) => {
+            let t = s.to_lowercase();
+            t.starts_with("429") || t.contains("too many requests") || t.contains("rate limit")
+        }
+        _ => false,
+    }
+}
+
 /// The pool.
 pub struct Manager {
     cfg: Arc<Config>,
@@ -296,6 +364,9 @@ pub struct Manager {
     /// picks, healthy counts and rebuild decisions until expiry.
     quarantine: RwLock<HashMap<String, QuarantineEntry>>,
     quarantine_adds_total: std::sync::atomic::AtomicI64,
+    /// Pool-wide registration cooldown after a Cloudflare 429. See
+    /// [`RegisterPacer`].
+    register_pacer: Arc<RegisterPacer>,
 }
 
 /// Sentinel for "not overridden".
@@ -499,6 +570,7 @@ impl Manager {
             nets: Arc::new(std::sync::RwLock::new(nets)),
             quarantine: RwLock::new(quarantine),
             quarantine_adds_total: std::sync::atomic::AtomicI64::new(0),
+            register_pacer: Arc::new(RegisterPacer::default()),
         }
     }
 
@@ -1031,10 +1103,34 @@ impl Manager {
     /// The private key is generated here and never leaves the process; only
     /// the public half goes to Cloudflare.
     async fn register_account(&self, idx: i64) -> Result<wg_store::UsqueConfig> {
-        // 1. Anonymous account.
-        let account = wg_tunnel::register("PC", "en_US", "")
-            .await
-            .map_err(|e| PoolError::InstanceError(idx, format!("注册失败: {e}")))?;
+        // 1. Anonymous account. A 429 here means Cloudflare is limiting
+        // registration bursts from this IP: cool the whole pool down with
+        // backoff and retry instead of failing this instance (and every
+        // concurrent create with it).
+        let account = {
+            let mut limited_attempts = 0u32;
+            loop {
+                self.register_pacer.pace().await;
+                match wg_tunnel::register("PC", "en_US", "").await {
+                    Ok(a) => {
+                        self.register_pacer.note_success().await;
+                        break a;
+                    }
+                    Err(e) if register_rate_limited(&e) => {
+                        limited_attempts += 1;
+                        if limited_attempts > 8 {
+                            return Err(PoolError::InstanceError(idx, format!("注册失败: {e}")));
+                        }
+                        let cooldown = self.register_pacer.note_rate_limited().await;
+                        tracing::warn!(idx, cooldown_s = cooldown.as_secs(), attempt = limited_attempts, error = %e, "registration rate limited; cooling down pool-wide");
+                        tokio::time::sleep(cooldown).await;
+                    }
+                    Err(e) => {
+                        return Err(PoolError::InstanceError(idx, format!("注册失败: {e}")));
+                    }
+                }
+            }
+        };
 
         let v4 = {
             let s = account.config.interface.addresses.v4.clone();
@@ -1079,10 +1175,32 @@ impl Manager {
         let spki = wg_tunnel::masque::public_key_spki_der(&signing);
         let pubkey_b64 = base64_encode(&spki);
 
-        // 3. Enroll, which returns the endpoint and its pinned key.
-        let enrolled = wg_tunnel::enroll_key(&account.id, &account.token, &pubkey_b64, "warpgate")
-            .await
-            .map_err(|e| PoolError::InstanceError(idx, format!("enroll 失败: {e}")))?;
+        // 3. Enroll, which returns the endpoint and its pinned key. Same
+        // rate-limit reaction as registration above.
+        let enrolled = {
+            let mut limited_attempts = 0u32;
+            loop {
+                self.register_pacer.pace().await;
+                match wg_tunnel::enroll_key(&account.id, &account.token, &pubkey_b64, "warpgate").await {
+                    Ok(a) => {
+                        self.register_pacer.note_success().await;
+                        break a;
+                    }
+                    Err(e) if register_rate_limited(&e) => {
+                        limited_attempts += 1;
+                        if limited_attempts > 8 {
+                            return Err(PoolError::InstanceError(idx, format!("enroll 失败: {e}")));
+                        }
+                        let cooldown = self.register_pacer.note_rate_limited().await;
+                        tracing::warn!(idx, cooldown_s = cooldown.as_secs(), attempt = limited_attempts, error = %e, "enroll rate limited; cooling down pool-wide");
+                        tokio::time::sleep(cooldown).await;
+                    }
+                    Err(e) => {
+                        return Err(PoolError::InstanceError(idx, format!("enroll 失败: {e}")));
+                    }
+                }
+            }
+        };
 
         let peer = enrolled
             .config
@@ -4410,4 +4528,47 @@ mod quarantine_tests {
         assert!(mgr3.quarantines().await.is_empty());
     }
 
+}
+
+#[cfg(test)]
+mod register_pacer_tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_grows_exponentially_and_caps() {
+        assert_eq!(RegisterPacer::cooldown_for(1), Duration::from_secs(60));
+        assert_eq!(RegisterPacer::cooldown_for(2), Duration::from_secs(120));
+        assert_eq!(RegisterPacer::cooldown_for(3), Duration::from_secs(240));
+        assert_eq!(RegisterPacer::cooldown_for(4), Duration::from_secs(480));
+        assert_eq!(RegisterPacer::cooldown_for(9), Duration::from_secs(600));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_sets_cooldown_and_success_clears() {
+        let pacer = RegisterPacer::default();
+        let cd = pacer.note_rate_limited().await;
+        assert_eq!(cd, Duration::from_secs(60));
+        {
+            let st = pacer.state.lock().await;
+            assert_eq!(st.strikes, 1);
+            assert!(st.until.is_some());
+        }
+        pacer.note_success().await;
+        let st = pacer.state.lock().await;
+        assert_eq!(st.strikes, 0);
+        assert!(st.until.is_none());
+    }
+
+    #[test]
+    fn detects_rate_limited_registration_errors() {
+        assert!(register_rate_limited(
+            &wg_tunnel::RegisterError::Rejected("429 Too Many Requests".into())
+        ));
+        assert!(!register_rate_limited(
+            &wg_tunnel::RegisterError::Rejected("500 boom".into())
+        ));
+        assert!(!register_rate_limited(
+            &wg_tunnel::RegisterError::Http("429".into())
+        ));
+    }
 }

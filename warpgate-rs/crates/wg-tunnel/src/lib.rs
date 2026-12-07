@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use register::{enroll_key, register};
+pub use register::{enroll_key, register, RegisterError};
 
 use wg_store::UsqueConfig;
 
