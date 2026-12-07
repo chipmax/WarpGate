@@ -356,6 +356,35 @@ impl From<wg_store::StoreError> for PoolError {
 pub type Result<T> = std::result::Result<T, PoolError>;
 
 /// Canonicalize an IPv6 address or /64 prefix to its `/64` network string.
+fn quarantine_state_path(base: &std::path::Path) -> std::path::PathBuf {
+    base.join("quarantine.json")
+}
+
+fn load_quarantine(base: &std::path::Path) -> HashMap<String, i64> {
+    let path = quarantine_state_path(base);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&text) else {
+        tracing::warn!(path = %path.display(), "quarantine state unreadable; starting empty");
+        return HashMap::new();
+    };
+    let now = now_millis() / 1000;
+    let mut map = map;
+    prune_quarantine(&mut map, now);
+    map
+}
+
+fn persist_quarantine(base: &std::path::Path, map: &HashMap<String, i64>) -> std::result::Result<(), String> {
+    let sorted: std::collections::BTreeMap<&String, &i64> = map.iter().collect();
+    let text = serde_json::to_string_pretty(&sorted).map_err(|e| e.to_string())?;
+    let path = quarantine_state_path(base);
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text + "\n").map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename {} -> {}: {}", tmp.display(), path.display(), e))?;
+    Ok(())
+}
+
 pub fn canonical_ipv6_64(input: &str) -> std::result::Result<String, String> {
     let trimmed = input.trim();
     let net: ipnet::Ipv6Net = if let Ok(n) = trimmed.parse::<ipnet::Ipv6Net>() {
@@ -407,6 +436,7 @@ impl Manager {
         if !paused.is_empty() {
             tracing::info!(paused = paused.len(), "启动时发现人工停止的实例");
         }
+        let quarantine = load_quarantine(&base);
         Self {
             cfg,
             base,
@@ -424,7 +454,7 @@ impl Manager {
             probe_stats: ProbeStats::default(),
             paused: RwLock::new(paused),
             nets: Arc::new(std::sync::RwLock::new(nets)),
-            quarantine: RwLock::new(HashMap::new()),
+            quarantine: RwLock::new(quarantine),
         }
     }
 
@@ -626,8 +656,11 @@ impl Manager {
             let mut q = self.quarantine.write().await;
             prune_quarantine(&mut q, now);
             q.insert(canon.clone(), until_unix);
+            persist_quarantine(&self.base, &q)?;
         }
-        Ok((canon.clone(), self.count_ipv6_prefix(&canon).await))
+        let affected = self.count_ipv6_prefix(&canon).await;
+        tracing::warn!(prefix = %canon, until_unix, instances = affected, "quarantined /64");
+        Ok((canon, affected))
     }
 
     /// Remove a /64 from quarantine. Returns how many live instances fall
@@ -637,8 +670,11 @@ impl Manager {
         {
             let mut q = self.quarantine.write().await;
             q.remove(&canon);
+            persist_quarantine(&self.base, &q)?;
         }
-        Ok(self.count_ipv6_prefix(&canon).await)
+        let affected = self.count_ipv6_prefix(&canon).await;
+        tracing::info!(prefix = %canon, instances = affected, "cleared quarantine for /64");
+        Ok(affected)
     }
 
     /// Active quarantines (expired entries pruned), sorted by prefix.
@@ -660,6 +696,15 @@ impl Manager {
         let mut q = self.quarantine.write().await;
         prune_quarantine(&mut q, now);
         q.contains_key(&prefix)
+    }
+
+    /// The quarantine expiry covering this address, if any.
+    pub async fn quarantine_until_for_ipv6(&self, ip: &str) -> Option<i64> {
+        let prefix = ipv6_64_of(ip)?;
+        let now = now_millis() / 1000;
+        let mut q = self.quarantine.write().await;
+        prune_quarantine(&mut q, now);
+        q.get(&prefix).copied()
     }
 
     async fn count_ipv6_prefix(&self, canon: &str) -> usize {
@@ -4251,4 +4296,34 @@ mod quarantine_tests {
         assert_eq!(m.len(), 1);
         assert!(m.contains_key("b"));
     }
+    #[tokio::test]
+    async fn quarantine_persists_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = std::sync::Arc::new(Config::default());
+        let until = now_millis() / 1000 + 3600;
+        {
+            let mgr = Manager::new(cfg.clone(), dir.path().to_path_buf());
+            let (canon, affected) = mgr
+                .quarantine_prefix("2a09:bac5:55f9:25d7::3c5:28", until)
+                .await
+                .unwrap();
+            assert_eq!(canon, "2a09:bac5:55f9:25d7::/64");
+            assert_eq!(affected, 0); // no live instances in this test pool
+        }
+        let mgr2 = Manager::new(cfg, dir.path().to_path_buf());
+        let live = mgr2.quarantines().await;
+        assert_eq!(live, vec![("2a09:bac5:55f9:25d7::/64".to_string(), until)]);
+        assert!(mgr2
+            .is_quarantined_ipv6("2a09:bac5:55f9:25d7::1")
+            .await);
+        mgr2.clear_quarantine_prefix("2a09:bac5:55f9:25d7::/64")
+            .await
+            .unwrap();
+        let mgr3 = Manager::new(
+            std::sync::Arc::new(Config::default()),
+            dir.path().to_path_buf(),
+        );
+        assert!(mgr3.quarantines().await.is_empty());
+    }
+
 }

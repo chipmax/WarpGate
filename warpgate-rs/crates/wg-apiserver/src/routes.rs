@@ -367,6 +367,8 @@ async fn handle_stats(State(st): State<AppState>) -> axum::response::Response {
         // reporting "not installed" made the status light look broken.
         "engine": "embedded-usque",
         "engine_running": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "quarantined_prefixes": st.mgr.quarantines().await.len() as i64,
         // --- observability (v0.13.32) ---
         // Stopped on purpose by an operator; excluded from the resident target.
         "paused": paused,
@@ -425,6 +427,7 @@ async fn handle_containers(State(st): State<AppState>) -> axum::response::Respon
         // `ip_mode` is `ip4` only when there is an IPv4 exit and no IPv6 one.
         let ip_mode = if !exit_v4.is_empty() && exit_v6.is_empty() { "ip4" } else { "ip6" };
         let quarantined = st.mgr.is_quarantined_ipv6(&exit_v6).await;
+        let quarantine_until = st.mgr.quarantine_until_for_ipv6(&exit_v6).await;
         let cf_403 = inst.cf_403_count.load(std::sync::atomic::Ordering::SeqCst);
         let cf_check = inst.cf_check_count.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -476,6 +479,7 @@ async fn handle_containers(State(st): State<AppState>) -> axum::response::Respon
             "ip_shared": shared.get(&exit_v6).copied().unwrap_or(0) > 1,
             "paused": meta.paused,
             "quarantined": quarantined,
+            "quarantine_until": quarantine_until,
             "fail_streak": inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
             "last_probe_age_s": age_secs(now, inst.last_ok_at.load(std::sync::atomic::Ordering::Relaxed)),
             "last_restart_age_s": age_secs(now, inst.last_restart_at.load(std::sync::atomic::Ordering::Relaxed)),
