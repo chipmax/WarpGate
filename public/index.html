@@ -1190,6 +1190,7 @@
       <section class="view" id="view-instances">
         <div class="view-title">实例管理</div>
         <div class="view-desc">WARP 实例的创建、重建、换IP、启停与删除</div>
+              <div id="quarantinePanel" style="margin:12px 0"></div>
 
         <div class="config-bar" style="padding-top:12px">
           <div class="config-group">
@@ -1670,6 +1671,7 @@
         if (data.success) {
           instances = data.data;
           renderTable();
+          renderQuarantine();
           loadStats();
           fillCredsPanel();
         }
@@ -1798,6 +1800,31 @@
           </div>
         `;
       }).join('');
+    }
+
+    async function renderQuarantine() {
+      const el = document.getElementById('quarantinePanel');
+      if (!el) return;
+      try {
+        const resp = await api('/api/quarantine');
+        const map = (resp && resp.success && resp.data && resp.data.quarantined) || {};
+        const rows = Object.entries(map);
+        if (!rows.length) { el.innerHTML = ''; return; }
+        el.innerHTML = '<div class="info-box"><strong>已隔离 /64 (Quarantined)</strong><br>' + rows.map(([pfx, info]) => {
+          const until = info && info.until_unix ? new Date(info.until_unix*1000).toLocaleString() : '-';
+          const reason = info && info.reason ? ' · ' + info.reason : '';
+          return `${pfx} · 至 ${until}${reason} <button class="btn-sm" onclick="clearQuarantine('${pfx}')">解除</button>`;
+        }).join('<br>') + '</div>';
+      } catch (e) { el.innerHTML = ''; }
+    }
+
+    async function clearQuarantine(prefix) {
+      if (!confirm('解除隔离 ' + prefix + ' ?')) return;
+      try {
+        const resp = await api('/api/quarantine/clear', { method: 'POST', body: JSON.stringify({ prefix }) });
+        if (resp.success) { showToast('已解除隔离', 'success'); loadContainers(); }
+        else showToast('解除失败: ' + (resp.error?.message || resp.msg || ''), 'error');
+      } catch (e) { showToast('解除失败: ' + (e.message || e), 'error'); }
     }
 
     // ==================== 代理池会话面板 ====================

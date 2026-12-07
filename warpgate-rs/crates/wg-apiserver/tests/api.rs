@@ -671,3 +671,86 @@ async fn rate_limit_engages_when_enabled() {
             "a failed rotate must not drop the instance: {body}"
         );
     }
+
+// ---- Quarantine contract (fork feature; coordinator depends on these shapes) ----
+
+fn post_public_with_key(path: &str, key: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("x-api-key", key)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn quarantine_requires_auth() {
+    let (app, _tmp) = app_with("secret-key", Vec::new()).await;
+    let (status, body) = call(&app, from_public("/api/quarantine")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+    let (status, _) = call(&app, from_public_with_key("/api/quarantine", "wrong")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn quarantine_roundtrip_and_containers_shape() {
+    let (app, _tmp) = app_with_one_instance("secret-key").await;
+    let until = 9999999999i64;
+    let (status, body) = call(
+        &app,
+        post_public_with_key(
+            "/api/quarantine",
+            "secret-key",
+            json!({"prefix": "2606:4700:110::1", "until_unix": until, "reason": "contract-test"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "add: {body}");
+    assert_eq!(body["code"], "00000");
+    assert_eq!(body["data"]["prefix"], "2606:4700:110::/64");
+    assert!(body["data"]["instances"].is_number(), "instances count present: {body}");
+    assert_eq!(body["data"]["reason"], "contract-test");
+    let (status, body) = call(&app, from_public_with_key("/api/quarantine", "secret-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let entry = &body["data"]["quarantined"]["2606:4700:110::/64"];
+    assert_eq!(entry["until_unix"], until);
+    assert_eq!(entry["reason"], "contract-test");
+    let (status, body) = call(&app, from_public_with_key("/api/containers", "secret-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body["data"].as_array().expect("containers array");
+    // The fixture instance may not have a probed exit IP yet at this point,
+    // so pin the field shapes (the contract) rather than the counted value.
+    let row = rows.first().expect("fixture instance present");
+    assert!(row.get("quarantined").is_some(), "quarantined field: {row}");
+    assert!(row.get("quarantine_until").is_some(), "quarantine_until field: {row}");
+    assert!(row.get("quarantine_reason").is_some(), "quarantine_reason field: {row}");
+    assert!(row.get("host_port").is_some());
+    let (status, body) = call(
+        &app,
+        post_public_with_key(
+            "/api/quarantine/clear",
+            "secret-key",
+            json!({"prefix": "2606:4700:110::/64"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clear: {body}");
+    let (status, body) = call(&app, from_public_with_key("/api/quarantine", "secret-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["quarantined"].as_object().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn stats_carry_version_and_quarantine_fields() {
+    let (app, _tmp) = app_with("secret-key", Vec::new()).await;
+    let (status, body) = call(&app, from_public_with_key("/api/stats", "secret-key")).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = &body["data"];
+    assert!(data["version"].as_str().map(|v| !v.is_empty()).unwrap_or(false), "stats.version missing: {data}");
+    assert_eq!(data["quarantined_prefixes"], 0);
+    assert!(data["quarantine_adds_total"].is_number());
+    assert!(data["instance_count"].is_number());
+    assert!(data["healthy_count"].is_number());
+}
