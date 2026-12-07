@@ -370,6 +370,8 @@ async fn handle_stats(State(st): State<AppState>) -> axum::response::Response {
         "version": env!("CARGO_PKG_VERSION"),
         "quarantined_prefixes": st.mgr.quarantines().await.len() as i64,
         "quarantine_adds_total": st.mgr.quarantine_adds(),
+        "distinct64": st.mgr.distinct64_count().await as i64,
+        "distinct64_rebuilds_total": st.mgr.balancer_rebuilds(),
         // --- observability (v0.13.32) ---
         // Stopped on purpose by an operator; excluded from the resident target.
         "paused": paused,

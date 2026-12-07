@@ -367,6 +367,10 @@ pub struct Manager {
     /// Pool-wide registration cooldown after a Cloudflare 429. See
     /// [`RegisterPacer`].
     register_pacer: Arc<RegisterPacer>,
+    /// Last balancer-driven rebuild per instance index, so rotation does
+    /// not churn the same exit repeatedly.
+    balance_last: RwLock<HashMap<i64, Instant>>,
+    balance_rebuilds_total: std::sync::atomic::AtomicI64,
 }
 
 /// Sentinel for "not overridden".
@@ -526,6 +530,65 @@ fn prune_quarantine(map: &mut HashMap<String, QuarantineEntry>, now: i64) -> Vec
     expired
 }
 
+/// The /64 prefix (first four hextets) of an IPv6 literal, if it parses.
+fn ipv6_prefix(ip: &str) -> Option<String> {
+    let addr: std::net::Ipv6Addr = ip.trim().parse().ok()?;
+    let s = addr.segments();
+    Some(format!("{:x}:{:x}:{:x}:{:x}", s[0], s[1], s[2], s[3]))
+}
+
+/// Per-/64 instance cap for balancing: aim for at least 64 distinct
+/// prefixes, so a 500-instance pool keeps any single /64 at or below
+/// roughly eight exits. Floor of 6 keeps small pools untouched-ish while
+/// still spreading their few surplus exits.
+fn balance_cap(running: usize) -> usize {
+    ((running + 63) / 64).max(6)
+}
+
+/// Pick surplus instances to rebuild for distinct-/64 balance: from each
+/// over-cap /64 group, in turn, lowest indexes first, skipping excluded
+/// ones (in-use, paused, recently balanced). Pure function for testing.
+fn surplus_picks(
+    groups: &HashMap<String, Vec<i64>>,
+    cap: usize,
+    max_pick: usize,
+    skip: &std::collections::HashSet<i64>,
+) -> Vec<i64> {
+    // Each over-cap group contributes at most (len - cap) candidates:
+    // eligible (non-skipped) indexes first, lowest first.
+    let mut work: Vec<(String, Vec<i64>)> = groups
+        .iter()
+        .filter(|(_, v)| v.len() > cap)
+        .map(|(k, v)| {
+            let surplus = v.len() - cap;
+            let mut x: Vec<i64> = v.iter().copied().filter(|i| !skip.contains(i)).collect();
+            x.sort_unstable();
+            x.truncate(surplus);
+            (k.clone(), x)
+        })
+        .filter(|(_, x)| !x.is_empty())
+        .collect();
+    work.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let mut picks: Vec<i64> = Vec::new();
+    while picks.len() < max_pick {
+        let mut progressed = false;
+        for (_, idxs) in work.iter_mut() {
+            if picks.len() >= max_pick {
+                break;
+            }
+            if let Some(idx) = idxs.first().copied() {
+                idxs.remove(0);
+                picks.push(idx);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    picks
+}
+
 impl Manager {
     /// A pool rooted at `base` with the given config.
     pub fn new(cfg: Arc<Config>, base: std::path::PathBuf) -> Self {
@@ -571,6 +634,8 @@ impl Manager {
             quarantine: RwLock::new(quarantine),
             quarantine_adds_total: std::sync::atomic::AtomicI64::new(0),
             register_pacer: Arc::new(RegisterPacer::default()),
+            balance_last: RwLock::new(HashMap::new()),
+            balance_rebuilds_total: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
@@ -2581,6 +2646,11 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
             let c = cancel.clone();
             tokio::spawn(async move { m.reconcile_loop(c).await });
         }
+        {
+            let m = self.clone();
+            let c = cancel.clone();
+            tokio::spawn(async move { m.balance_loop(c).await });
+        }
     }
 
     /// Keep the pool at `resident_count`.
@@ -2849,6 +2919,121 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
     /// accounts onto the same observed egress address. So the console has to
     /// report it rather than assume corruption, and any repair is a gamble that
     /// has to be bounded.
+    /// Distinct /64 prefixes across live instances' observed exit IPv6.
+    pub async fn distinct64_count(&self) -> usize {
+        let map = self.instances.read().await;
+        let mut set = std::collections::HashSet::new();
+        for inst in map.values() {
+            let ip = inst.last_exit_ipv6.read().await.clone();
+            if let Some(p) = ipv6_prefix(&ip) {
+                set.insert(p);
+            }
+        }
+        set.len()
+    }
+
+    /// Balancer-driven rebuilds since process start.
+    pub fn balancer_rebuilds(&self) -> i64 {
+        self.balance_rebuilds_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One distinct-/64 balance pass: rebuild a few instances from the most
+    /// over-represented /64 groups so fresh registrations can land in
+    /// sparser prefixes. Rebuilds go through the normal registration path,
+    /// so the 429 pacer applies. Conservative by design: at most 6 picks
+    /// per pass, none that hold a live sticky session, are paused, or were
+    /// balanced within the last hour, and none while the pool is unhealthy.
+    async fn balance_distinct64_pass(&self) {
+        let (running, snapshot): (usize, Vec<(i64, String)>) = {
+            let map = self.instances.read().await;
+            let mut out = Vec::new();
+            for (idx, inst) in map.iter() {
+                let ip = inst.last_exit_ipv6.read().await.clone();
+                if let Some(p) = ipv6_prefix(&ip) {
+                    out.push((*idx, p));
+                }
+            }
+            (map.len(), out)
+        };
+        if running < 50 || snapshot.len() < 50 {
+            return;
+        }
+        let healthy = self.healthy_count().await;
+        if healthy * 100 < running * 80 {
+            tracing::debug!(healthy, running, "distinct64 balancer skipped: pool unhealthy");
+            return;
+        }
+        let cap = balance_cap(running);
+        let mut groups: HashMap<String, Vec<i64>> = HashMap::new();
+        for (idx, p) in &snapshot {
+            groups.entry(p.clone()).or_default().push(*idx);
+        }
+        let mut skip = std::collections::HashSet::new();
+        {
+            let sticky = self.sticky.read().await;
+            let now = Instant::now();
+            for e in sticky.values() {
+                if e.expires_at > now {
+                    skip.insert(e.index);
+                }
+            }
+        }
+        {
+            let last = self.balance_last.read().await;
+            let now = Instant::now();
+            for (idx, t) in last.iter() {
+                if now.duration_since(*t) < Duration::from_secs(3600) {
+                    skip.insert(*idx);
+                }
+            }
+        }
+        {
+            let paused = self.paused.read().await;
+            for idx in paused.iter() {
+                skip.insert(*idx);
+            }
+        }
+        let picks = surplus_picks(&groups, cap, 6, &skip);
+        tracing::info!(distinct64 = groups.len(), cap, picks = picks.len(), "distinct64 balance check");
+        if picks.is_empty() {
+            return;
+        }
+        for idx in picks {
+            let old = snapshot
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
+            match self.rebuild(idx).await {
+                Ok(()) => {
+                    self.balance_last.write().await.insert(idx, Instant::now());
+                    self.balance_rebuilds_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tracing::info!(idx, old_prefix = %old, "distinct64 balancer rebuilt instance");
+                }
+                Err(e) => {
+                    tracing::warn!(idx, error = %e, "distinct64 balancer rebuild failed");
+                }
+            }
+        }
+    }
+
+    async fn balance_loop(self: &Arc<Self>, cancel: tokio_util::sync::CancellationToken) {
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Skip the immediate first tick: let the pool settle after boot.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = interval.tick() => {
+                    self.balance_distinct64_pass().await;
+                }
+            }
+        }
+    }
+
     pub async fn duplicate_exit_ips(&self) -> Vec<(String, Vec<i64>)> {
         let mut by_ip: HashMap<String, Vec<i64>> = HashMap::new();
         for inst in self.all().await {
@@ -4570,5 +4755,45 @@ mod register_pacer_tests {
         assert!(!register_rate_limited(
             &wg_tunnel::RegisterError::Http("429".into())
         ));
+    }
+}
+
+#[cfg(test)]
+mod distinct64_tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_prefix_extracts_first_four_hextets() {
+        assert_eq!(
+            ipv6_prefix("2a09:bac5:55fc:1d05::2e4:92"),
+            Some("2a09:bac5:55fc:1d05".to_string())
+        );
+        assert_eq!(
+            ipv6_prefix("2606:4700:4700::1111"),
+            Some("2606:4700:4700:0".to_string())
+        );
+        assert_eq!(ipv6_prefix(""), None);
+        assert_eq!(ipv6_prefix("104.28.222.43"), None);
+        assert_eq!(ipv6_prefix("not-an-ip"), None);
+    }
+
+    #[test]
+    fn surplus_picks_respect_cap_max_and_skip() {
+        let mut groups: HashMap<String, Vec<i64>> = HashMap::new();
+        groups.insert("a".to_string(), vec![3, 1, 2, 4]);
+        groups.insert("b".to_string(), vec![10, 11]);
+        groups.insert("c".to_string(), vec![20, 21, 22]);
+        let skip: std::collections::HashSet<i64> = [1].into_iter().collect();
+        let picks = surplus_picks(&groups, 2, 6, &skip);
+        assert_eq!(picks, vec![2, 20, 3]);
+        let picks = surplus_picks(&groups, 2, 2, &skip);
+        assert_eq!(picks, vec![2, 20]);
+    }
+
+    #[test]
+    fn balance_cap_targets_64_prefixes() {
+        assert_eq!(balance_cap(500), 8);
+        assert_eq!(balance_cap(100), 6);
+        assert_eq!(balance_cap(1000), 16);
     }
 }
