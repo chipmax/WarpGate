@@ -294,7 +294,8 @@ pub struct Manager {
     /// Per-/64 quarantine overlay: canonical IPv6 /64 -> until (unix s).
     /// Quarantined instances stay running but are excluded from acquire
     /// picks, healthy counts and rebuild decisions until expiry.
-    quarantine: RwLock<HashMap<String, i64>>,
+    quarantine: RwLock<HashMap<String, QuarantineEntry>>,
+    quarantine_adds_total: std::sync::atomic::AtomicI64,
 }
 
 /// Sentinel for "not overridden".
@@ -356,27 +357,60 @@ impl From<wg_store::StoreError> for PoolError {
 pub type Result<T> = std::result::Result<T, PoolError>;
 
 /// Canonicalize an IPv6 address or /64 prefix to its `/64` network string.
+/// One /64 quarantine record: until when, and why (free-text reason from
+/// the caller, shown in the console and persisted across restarts).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QuarantineEntry {
+    pub until_unix: i64,
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Public view of one active quarantine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuarantineInfo {
+    pub prefix: String,
+    pub until_unix: i64,
+    pub reason: String,
+}
+
 fn quarantine_state_path(base: &std::path::Path) -> std::path::PathBuf {
     base.join("quarantine.json")
 }
 
-fn load_quarantine(base: &std::path::Path) -> HashMap<String, i64> {
+fn load_quarantine(base: &std::path::Path) -> HashMap<String, QuarantineEntry> {
     let path = quarantine_state_path(base);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return HashMap::new();
     };
-    let Ok(map) = serde_json::from_str::<HashMap<String, i64>>(&text) else {
+    // v1 files are {prefix: until_unix}; v2 are {prefix: {until_unix, reason}}.
+    let Ok(raw) = serde_json::from_str::<HashMap<String, serde_json::Value>>(&text) else {
         tracing::warn!(path = %path.display(), "quarantine state unreadable; starting empty");
         return HashMap::new();
     };
     let now = now_millis() / 1000;
-    let mut map = map;
-    prune_quarantine(&mut map, now);
+    let mut map = HashMap::new();
+    for (prefix, value) in raw {
+        let entry = match value {
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(until) => QuarantineEntry { until_unix: until, reason: String::new() },
+                None => continue,
+            },
+            serde_json::Value::Object(_) => match serde_json::from_value::<QuarantineEntry>(value) {
+                Ok(e) => e,
+                Err(_) => continue,
+            },
+            _ => continue,
+        };
+        if entry.until_unix > now {
+            map.insert(prefix, entry);
+        }
+    }
     map
 }
 
-fn persist_quarantine(base: &std::path::Path, map: &HashMap<String, i64>) -> std::result::Result<(), String> {
-    let sorted: std::collections::BTreeMap<&String, &i64> = map.iter().collect();
+fn persist_quarantine(base: &std::path::Path, map: &HashMap<String, QuarantineEntry>) -> std::result::Result<(), String> {
+    let sorted: std::collections::BTreeMap<&String, &QuarantineEntry> = map.iter().collect();
     let text = serde_json::to_string_pretty(&sorted).map_err(|e| e.to_string())?;
     let path = quarantine_state_path(base);
     let tmp = path.with_extension("json.tmp");
@@ -408,8 +442,17 @@ pub fn ipv6_64_of(ip: &str) -> Option<String> {
     Some(format!("{}/64", net.network()))
 }
 
-fn prune_quarantine(map: &mut HashMap<String, i64>, now: i64) {
-    map.retain(|_, until| *until > now);
+fn prune_quarantine(map: &mut HashMap<String, QuarantineEntry>, now: i64) -> Vec<String> {
+    let mut expired = Vec::new();
+    map.retain(|prefix, entry| {
+        if entry.until_unix > now {
+            true
+        } else {
+            expired.push(prefix.clone());
+            false
+        }
+    });
+    expired
 }
 
 impl Manager {
@@ -455,6 +498,7 @@ impl Manager {
             paused: RwLock::new(paused),
             nets: Arc::new(std::sync::RwLock::new(nets)),
             quarantine: RwLock::new(quarantine),
+            quarantine_adds_total: std::sync::atomic::AtomicI64::new(0),
         }
     }
 
@@ -599,7 +643,7 @@ impl Manager {
             .filter(|i| i.is_running_now())
             .collect();
         let quarantined_set: std::collections::HashSet<String> =
-            self.quarantines().await.into_iter().map(|(p, _)| p).collect();
+            self.quarantines().await.into_iter().map(|q| q.prefix).collect();
         let mut healthy: Vec<&Arc<Instance>> = Vec::with_capacity(running.len());
         for inst in running {
             let exit_ip = inst.last_exit_ipv6.read().await.clone();
@@ -646,6 +690,7 @@ impl Manager {
         &self,
         prefix: &str,
         until_unix: i64,
+        reason: &str,
     ) -> std::result::Result<(String, usize), String> {
         let canon = canonical_ipv6_64(prefix)?;
         let now = now_millis() / 1000;
@@ -654,12 +699,17 @@ impl Manager {
         }
         {
             let mut q = self.quarantine.write().await;
-            prune_quarantine(&mut q, now);
-            q.insert(canon.clone(), until_unix);
+            let _ = prune_quarantine(&mut q, now);
+            q.insert(
+                canon.clone(),
+                QuarantineEntry { until_unix, reason: reason.to_string() },
+            );
             persist_quarantine(&self.base, &q)?;
         }
+        self.quarantine_adds_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let affected = self.count_ipv6_prefix(&canon).await;
-        tracing::warn!(prefix = %canon, until_unix, instances = affected, "quarantined /64");
+        tracing::warn!(prefix = %canon, until_unix, reason, instances = affected, "quarantined /64");
         Ok((canon, affected))
     }
 
@@ -678,13 +728,28 @@ impl Manager {
     }
 
     /// Active quarantines (expired entries pruned), sorted by prefix.
-    pub async fn quarantines(&self) -> Vec<(String, i64)> {
+    pub async fn quarantines(&self) -> Vec<QuarantineInfo> {
         let now = now_millis() / 1000;
         let mut q = self.quarantine.write().await;
-        prune_quarantine(&mut q, now);
-        let mut v: Vec<(String, i64)> = q.iter().map(|(k, &v)| (k.clone(), v)).collect();
-        v.sort();
+        let expired = prune_quarantine(&mut q, now);
+        for p in &expired {
+            tracing::info!(prefix = %p, "quarantine expired; /64 back in rotation");
+        }
+        let mut v: Vec<QuarantineInfo> = q
+            .iter()
+            .map(|(k, e)| QuarantineInfo {
+                prefix: k.clone(),
+                until_unix: e.until_unix,
+                reason: e.reason.clone(),
+            })
+            .collect();
+        v.sort_by(|a, b| a.prefix.cmp(&b.prefix));
         v
+    }
+
+    /// Total quarantine adds since process start (observability counter).
+    pub fn quarantine_adds(&self) -> i64 {
+        self.quarantine_adds_total.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether this exit IPv6 falls in a currently quarantined /64.
@@ -694,17 +759,17 @@ impl Manager {
         };
         let now = now_millis() / 1000;
         let mut q = self.quarantine.write().await;
-        prune_quarantine(&mut q, now);
+        let _ = prune_quarantine(&mut q, now);
         q.contains_key(&prefix)
     }
 
-    /// The quarantine expiry covering this address, if any.
-    pub async fn quarantine_until_for_ipv6(&self, ip: &str) -> Option<i64> {
+    /// The quarantine entry covering this address, if any.
+    pub async fn quarantine_entry_for_ipv6(&self, ip: &str) -> Option<QuarantineEntry> {
         let prefix = ipv6_64_of(ip)?;
         let now = now_millis() / 1000;
         let mut q = self.quarantine.write().await;
-        prune_quarantine(&mut q, now);
-        q.get(&prefix).copied()
+        let _ = prune_quarantine(&mut q, now);
+        q.get(&prefix).cloned()
     }
 
     async fn count_ipv6_prefix(&self, canon: &str) -> usize {
@@ -2283,7 +2348,7 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
     /// Instances that are running AND not unhealthy.
     pub async fn healthy_count(&self) -> usize {
         let quarantined: std::collections::HashSet<String> =
-            self.quarantines().await.into_iter().map(|(p, _)| p).collect();
+            self.quarantines().await.into_iter().map(|q| q.prefix).collect();
         let mut n = 0usize;
         for i in self.instances.read().await.values() {
             if !i.is_healthy_now() {
@@ -4291,11 +4356,27 @@ mod quarantine_tests {
 
     #[test]
     fn prune_drops_expired() {
-        let mut m = HashMap::from([("a".to_string(), 100i64), ("b".to_string(), 200i64)]);
+        let mut m = HashMap::from([
+            ("a".to_string(), QuarantineEntry { until_unix: 100, reason: String::new() }),
+            ("b".to_string(), QuarantineEntry { until_unix: 200, reason: String::new() }),
+        ]);
         prune_quarantine(&mut m, 150);
         assert_eq!(m.len(), 1);
         assert!(m.contains_key("b"));
     }
+    #[test]
+    fn load_quarantine_migrates_v1_int_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let until = now_millis() / 1000 + 3600;
+        let content =
+            "{\"2a09:bac5:55f9:25d7::/64\": ".to_string() + &until.to_string() + "}";
+        std::fs::write(dir.path().join("quarantine.json"), content).unwrap();
+        let map = load_quarantine(dir.path());
+        let e = map.get("2a09:bac5:55f9:25d7::/64").expect("v1 entry migrated");
+        assert_eq!(e.until_unix, until);
+        assert_eq!(e.reason, "");
+    }
+
     #[tokio::test]
     async fn quarantine_persists_across_restart() {
         let dir = tempfile::tempdir().unwrap();
@@ -4304,7 +4385,7 @@ mod quarantine_tests {
         {
             let mgr = Manager::new(cfg.clone(), dir.path().to_path_buf());
             let (canon, affected) = mgr
-                .quarantine_prefix("2a09:bac5:55f9:25d7::3c5:28", until)
+                .quarantine_prefix("2a09:bac5:55f9:25d7::3c5:28", until, "quota-burned")
                 .await
                 .unwrap();
             assert_eq!(canon, "2a09:bac5:55f9:25d7::/64");
@@ -4312,7 +4393,10 @@ mod quarantine_tests {
         }
         let mgr2 = Manager::new(cfg, dir.path().to_path_buf());
         let live = mgr2.quarantines().await;
-        assert_eq!(live, vec![("2a09:bac5:55f9:25d7::/64".to_string(), until)]);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].prefix, "2a09:bac5:55f9:25d7::/64");
+        assert_eq!(live[0].until_unix, until);
+        assert_eq!(live[0].reason, "quota-burned");
         assert!(mgr2
             .is_quarantined_ipv6("2a09:bac5:55f9:25d7::1")
             .await);

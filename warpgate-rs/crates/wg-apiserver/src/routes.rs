@@ -12,7 +12,7 @@ use serde::Deserialize;
 use axum::response::IntoResponse;
 use serde_json::{json, Value};
 use wg_config::Config;
-use wg_pool::Manager;
+use wg_pool::{Manager, QuarantineEntry};
 
 use crate::auth::AuthState;
 use crate::error::{bad_request, business_error, internal, not_found, ok, unauthorized};
@@ -369,6 +369,7 @@ async fn handle_stats(State(st): State<AppState>) -> axum::response::Response {
         "engine_running": true,
         "version": env!("CARGO_PKG_VERSION"),
         "quarantined_prefixes": st.mgr.quarantines().await.len() as i64,
+        "quarantine_adds_total": st.mgr.quarantine_adds(),
         // --- observability (v0.13.32) ---
         // Stopped on purpose by an operator; excluded from the resident target.
         "paused": paused,
@@ -427,7 +428,9 @@ async fn handle_containers(State(st): State<AppState>) -> axum::response::Respon
         // `ip_mode` is `ip4` only when there is an IPv4 exit and no IPv6 one.
         let ip_mode = if !exit_v4.is_empty() && exit_v6.is_empty() { "ip4" } else { "ip6" };
         let quarantined = st.mgr.is_quarantined_ipv6(&exit_v6).await;
-        let quarantine_until = st.mgr.quarantine_until_for_ipv6(&exit_v6).await;
+        let quarantine_entry = st.mgr.quarantine_entry_for_ipv6(&exit_v6).await;
+        let quarantine_until = quarantine_entry.as_ref().map(|e| e.until_unix);
+        let quarantine_reason = quarantine_entry.map(|e| e.reason);
         let cf_403 = inst.cf_403_count.load(std::sync::atomic::Ordering::SeqCst);
         let cf_check = inst.cf_check_count.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -480,6 +483,7 @@ async fn handle_containers(State(st): State<AppState>) -> axum::response::Respon
             "paused": meta.paused,
             "quarantined": quarantined,
             "quarantine_until": quarantine_until,
+            "quarantine_reason": quarantine_reason,
             "fail_streak": inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
             "last_probe_age_s": age_secs(now, inst.last_ok_at.load(std::sync::atomic::Ordering::Relaxed)),
             "last_restart_age_s": age_secs(now, inst.last_restart_at.load(std::sync::atomic::Ordering::Relaxed)),
@@ -528,6 +532,8 @@ fn resolve_index(req: &IndexRequest) -> i64 {
 struct QuarantineAddRequest {
     prefix: String,
     until_unix: i64,
+    #[serde(default)]
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -542,10 +548,11 @@ async fn handle_quarantine_add(
     State(st): State<AppState>,
     Json(body): Json<QuarantineAddRequest>,
 ) -> axum::response::Response {
-    match st.mgr.quarantine_prefix(&body.prefix, body.until_unix).await {
+    match st.mgr.quarantine_prefix(&body.prefix, body.until_unix, &body.reason).await {
         Ok((canon, affected)) => ok(json!({
             "prefix": canon,
             "until_unix": body.until_unix,
+            "reason": body.reason,
             "instances": affected,
         })),
         Err(e) => bad_request(e),
@@ -565,8 +572,13 @@ async fn handle_quarantine_clear(
 
 /// `GET /api/quarantine` — active quarantines as {prefix: until_unix}.
 async fn handle_quarantine_list(State(st): State<AppState>) -> axum::response::Response {
-    let map: std::collections::BTreeMap<String, i64> =
-        st.mgr.quarantines().await.into_iter().collect();
+    let map: std::collections::BTreeMap<String, QuarantineEntry> = st
+        .mgr
+        .quarantines()
+        .await
+        .into_iter()
+        .map(|q| (q.prefix, QuarantineEntry { until_unix: q.until_unix, reason: q.reason }))
+        .collect();
     ok(json!({ "quarantined": map }))
 }
 
