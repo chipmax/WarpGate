@@ -2994,6 +2994,23 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                 skip.insert(*idx);
             }
         }
+        {
+            // Never rebuild an instance whose /64 is currently quarantined:
+            // a fresh registration would land in a new prefix and silently
+            // defeat the operator/coordinator quarantine of the old one.
+            let quarantine = self.quarantine.read().await;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            for (idx, pfx) in &snapshot {
+                if let Some(entry) = quarantine.get(pfx) {
+                    if entry.until_unix > now_unix {
+                        skip.insert(*idx);
+                    }
+                }
+            }
+        }
         let picks = surplus_picks(&groups, cap, 6, &skip);
         tracing::info!(distinct64 = groups.len(), cap, picks = picks.len(), "distinct64 balance check");
         if picks.is_empty() {
@@ -3013,6 +3030,10 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                     tracing::info!(idx, old_prefix = %old, "distinct64 balancer rebuilt instance");
                 }
                 Err(e) => {
+                    // Record the attempt even on failure: without this a
+                    // persistently failing instance is re-picked every pass
+                    // and burns registration attempts in a tight loop.
+                    self.balance_last.write().await.insert(idx, Instant::now());
                     tracing::warn!(idx, error = %e, "distinct64 balancer rebuild failed");
                 }
             }
