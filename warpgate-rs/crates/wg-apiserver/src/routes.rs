@@ -53,6 +53,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/pool/rotate", post(handle_rotate))
         .route("/api/pool/report", post(handle_report))
         .route("/api/pool/dedupe", post(handle_dedupe))
+        .route("/api/quarantine", get(handle_quarantine_list).post(handle_quarantine_add))
+        .route("/api/quarantine/clear", post(handle_quarantine_clear))
         .route("/api/pool/dedicated", get(handle_dedicated_list))
         .route("/api/pool/dedicated/history", get(handle_dedicated_history))
         .route("/api/pool/dedicated/bind", post(handle_dedicated_bind))
@@ -422,6 +424,7 @@ async fn handle_containers(State(st): State<AppState>) -> axum::response::Respon
         let exit_ip = if exit_v6.is_empty() { exit_v4.clone() } else { exit_v6.clone() };
         // `ip_mode` is `ip4` only when there is an IPv4 exit and no IPv6 one.
         let ip_mode = if !exit_v4.is_empty() && exit_v6.is_empty() { "ip4" } else { "ip6" };
+        let quarantined = st.mgr.is_quarantined_ipv6(&exit_v6).await;
         let cf_403 = inst.cf_403_count.load(std::sync::atomic::Ordering::SeqCst);
         let cf_check = inst.cf_check_count.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -472,6 +475,7 @@ async fn handle_containers(State(st): State<AppState>) -> axum::response::Respon
             // True when another instance reports the same exit address.
             "ip_shared": shared.get(&exit_v6).copied().unwrap_or(0) > 1,
             "paused": meta.paused,
+            "quarantined": quarantined,
             "fail_streak": inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed),
             "last_probe_age_s": age_secs(now, inst.last_ok_at.load(std::sync::atomic::Ordering::Relaxed)),
             "last_restart_age_s": age_secs(now, inst.last_restart_at.load(std::sync::atomic::Ordering::Relaxed)),
@@ -514,6 +518,52 @@ fn resolve_index(req: &IndexRequest) -> i64 {
         .strip_prefix("warp-")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
+}
+
+#[derive(Deserialize)]
+struct QuarantineAddRequest {
+    prefix: String,
+    until_unix: i64,
+}
+
+#[derive(Deserialize)]
+struct QuarantineClearRequest {
+    prefix: String,
+}
+
+/// `POST /api/quarantine` — exclude every instance whose exit IPv6 falls in
+/// the given /64 until `until_unix` (still running, skipped by acquire,
+/// healthy counts and rebuilds; listed as `quarantined` in /api/containers).
+async fn handle_quarantine_add(
+    State(st): State<AppState>,
+    Json(body): Json<QuarantineAddRequest>,
+) -> axum::response::Response {
+    match st.mgr.quarantine_prefix(&body.prefix, body.until_unix).await {
+        Ok((canon, affected)) => ok(json!({
+            "prefix": canon,
+            "until_unix": body.until_unix,
+            "instances": affected,
+        })),
+        Err(e) => bad_request(e),
+    }
+}
+
+/// `POST /api/quarantine/clear` — lift a /64 quarantine immediately.
+async fn handle_quarantine_clear(
+    State(st): State<AppState>,
+    Json(body): Json<QuarantineClearRequest>,
+) -> axum::response::Response {
+    match st.mgr.clear_quarantine_prefix(&body.prefix).await {
+        Ok(affected) => ok(json!({ "prefix": body.prefix, "instances": affected })),
+        Err(e) => bad_request(e),
+    }
+}
+
+/// `GET /api/quarantine` — active quarantines as {prefix: until_unix}.
+async fn handle_quarantine_list(State(st): State<AppState>) -> axum::response::Response {
+    let map: std::collections::BTreeMap<String, i64> =
+        st.mgr.quarantines().await.into_iter().collect();
+    ok(json!({ "quarantined": map }))
 }
 
 async fn handle_create(

@@ -291,6 +291,10 @@ pub struct Manager {
     /// it per connection, so an edit is visible to every port at once without
     /// touching a socket.
     nets: Arc<std::sync::RwLock<Vec<ipnet::IpNet>>>,
+    /// Per-/64 quarantine overlay: canonical IPv6 /64 -> until (unix s).
+    /// Quarantined instances stay running but are excluded from acquire
+    /// picks, healthy counts and rebuild decisions until expiry.
+    quarantine: RwLock<HashMap<String, i64>>,
 }
 
 /// Sentinel for "not overridden".
@@ -351,6 +355,34 @@ impl From<wg_store::StoreError> for PoolError {
 
 pub type Result<T> = std::result::Result<T, PoolError>;
 
+/// Canonicalize an IPv6 address or /64 prefix to its `/64` network string.
+pub fn canonical_ipv6_64(input: &str) -> std::result::Result<String, String> {
+    let trimmed = input.trim();
+    let net: ipnet::Ipv6Net = if let Ok(n) = trimmed.parse::<ipnet::Ipv6Net>() {
+        if n.prefix_len() != 64 {
+            return Err(format!("prefix {} is not a /64", input));
+        }
+        n
+    } else {
+        let addr: std::net::Ipv6Addr = trimmed
+            .parse()
+            .map_err(|e| format!("invalid IPv6 prefix {}: {}", input, e))?;
+        ipnet::Ipv6Net::new(addr, 64).map_err(|e| e.to_string())?
+    };
+    Ok(format!("{}/64", net.network()))
+}
+
+/// The /64 network string covering one IPv6 address, if it parses.
+pub fn ipv6_64_of(ip: &str) -> Option<String> {
+    let addr: std::net::Ipv6Addr = ip.parse().ok()?;
+    let net = ipnet::Ipv6Net::new(addr, 64).ok()?;
+    Some(format!("{}/64", net.network()))
+}
+
+fn prune_quarantine(map: &mut HashMap<String, i64>, now: i64) {
+    map.retain(|_, until| *until > now);
+}
+
 impl Manager {
     /// A pool rooted at `base` with the given config.
     pub fn new(cfg: Arc<Config>, base: std::path::PathBuf) -> Self {
@@ -392,6 +424,7 @@ impl Manager {
             probe_stats: ProbeStats::default(),
             paused: RwLock::new(paused),
             nets: Arc::new(std::sync::RwLock::new(nets)),
+            quarantine: RwLock::new(HashMap::new()),
         }
     }
 
@@ -511,10 +544,16 @@ impl Manager {
                 })
             };
             if let Some(idx) = hit {
-                let insts = self.instances.read().await;
-                if let Some(i) = insts.get(&idx) {
+                let candidate = {
+                    let insts = self.instances.read().await;
+                    insts.get(&idx).cloned()
+                };
+                if let Some(i) = candidate {
                     if i.is_running_now() {
-                        return Ok(i.clone());
+                        let exit_ip = i.last_exit_ipv6.read().await.clone();
+                        if !self.is_quarantined_ipv6(&exit_ip).await {
+                            return Ok(i);
+                        }
                     }
                 }
             }
@@ -524,11 +563,23 @@ impl Manager {
         let insts = self.instances.read().await;
         let mut idxs: Vec<i64> = insts.keys().copied().collect();
         idxs.sort_unstable();
-        let healthy: Vec<&Arc<Instance>> = idxs
+        let running: Vec<&Arc<Instance>> = idxs
             .iter()
             .filter_map(|i| insts.get(i))
             .filter(|i| i.is_running_now())
             .collect();
+        let quarantined_set: std::collections::HashSet<String> =
+            self.quarantines().await.into_iter().map(|(p, _)| p).collect();
+        let mut healthy: Vec<&Arc<Instance>> = Vec::with_capacity(running.len());
+        for inst in running {
+            let exit_ip = inst.last_exit_ipv6.read().await.clone();
+            if let Some(pfx) = ipv6_64_of(&exit_ip) {
+                if quarantined_set.contains(&pfx) {
+                    continue;
+                }
+            }
+            healthy.push(inst);
+        }
 
         if healthy.is_empty() {
             return Err(PoolError::NoAvailableProxy);
@@ -555,6 +606,71 @@ impl Manager {
         }
 
         Ok(inst)
+    }
+
+    /// Quarantine every instance whose current exit IPv6 falls in `prefix`
+    /// until `until_unix`. Returns the canonical prefix and how many live
+    /// instances it covers. Instances keep running; they are excluded from
+    /// acquire picks, healthy counts and rebuild decisions meanwhile.
+    pub async fn quarantine_prefix(
+        &self,
+        prefix: &str,
+        until_unix: i64,
+    ) -> std::result::Result<(String, usize), String> {
+        let canon = canonical_ipv6_64(prefix)?;
+        let now = now_millis() / 1000;
+        if until_unix <= now {
+            return Err("until_unix must be in the future".to_string());
+        }
+        {
+            let mut q = self.quarantine.write().await;
+            prune_quarantine(&mut q, now);
+            q.insert(canon.clone(), until_unix);
+        }
+        Ok((canon.clone(), self.count_ipv6_prefix(&canon).await))
+    }
+
+    /// Remove a /64 from quarantine. Returns how many live instances fall
+    /// under it (now eligible again).
+    pub async fn clear_quarantine_prefix(&self, prefix: &str) -> std::result::Result<usize, String> {
+        let canon = canonical_ipv6_64(prefix)?;
+        {
+            let mut q = self.quarantine.write().await;
+            q.remove(&canon);
+        }
+        Ok(self.count_ipv6_prefix(&canon).await)
+    }
+
+    /// Active quarantines (expired entries pruned), sorted by prefix.
+    pub async fn quarantines(&self) -> Vec<(String, i64)> {
+        let now = now_millis() / 1000;
+        let mut q = self.quarantine.write().await;
+        prune_quarantine(&mut q, now);
+        let mut v: Vec<(String, i64)> = q.iter().map(|(k, &v)| (k.clone(), v)).collect();
+        v.sort();
+        v
+    }
+
+    /// Whether this exit IPv6 falls in a currently quarantined /64.
+    pub async fn is_quarantined_ipv6(&self, ip: &str) -> bool {
+        let Some(prefix) = ipv6_64_of(ip) else {
+            return false;
+        };
+        let now = now_millis() / 1000;
+        let mut q = self.quarantine.write().await;
+        prune_quarantine(&mut q, now);
+        q.contains_key(&prefix)
+    }
+
+    async fn count_ipv6_prefix(&self, canon: &str) -> usize {
+        let mut n = 0usize;
+        for i in self.instances.read().await.values() {
+            let ip = i.last_exit_ipv6.read().await.clone();
+            if ipv6_64_of(&ip).as_deref() == Some(canon) {
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Drop a sticky binding.
@@ -2121,12 +2237,22 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
 
     /// Instances that are running AND not unhealthy.
     pub async fn healthy_count(&self) -> usize {
-        self.instances
-            .read()
-            .await
-            .values()
-            .filter(|i| i.is_healthy_now())
-            .count()
+        let quarantined: std::collections::HashSet<String> =
+            self.quarantines().await.into_iter().map(|(p, _)| p).collect();
+        let mut n = 0usize;
+        for i in self.instances.read().await.values() {
+            if !i.is_healthy_now() {
+                continue;
+            }
+            let exit_ip = i.last_exit_ipv6.read().await.clone();
+            if let Some(pfx) = ipv6_64_of(&exit_ip) {
+                if quarantined.contains(&pfx) {
+                    continue;
+                }
+            }
+            n += 1;
+        }
+        n
     }
 
     pub async fn all(&self) -> Vec<Arc<Instance>> {
@@ -2348,11 +2474,21 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEIaU7MToJm9NKp8YfGxR6r+/h4mcG\n\
                             // of the Cloudflare per-IP quota and ends with the
                             // whole pool unable to connect, so recycle the
                             // engine once the count gets unreasonable.
+                            if let Some(inst) = self.get(idx).await {
+                                let exit_ip = inst.last_exit_ipv6.read().await.clone();
+                                if self.is_quarantined_ipv6(&exit_ip).await {
+                                    continue;
+                                }
+                            }
                             self.recycle_if_leaky(idx).await;
                             continue;
                         }
 
                         let Some(inst) = self.get(idx).await else { continue };
+                        let exit_ip = inst.last_exit_ipv6.read().await.clone();
+                        if self.is_quarantined_ipv6(&exit_ip).await {
+                            continue;
+                        }
                         let streak = inst.fail_streak.load(std::sync::atomic::Ordering::Relaxed);
 
                         // Restart after two consecutive misses: one miss is
@@ -4073,4 +4209,46 @@ fn today_utc() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_full_address_and_prefix() {
+        assert_eq!(
+            canonical_ipv6_64("2a09:bac5:55f9:25d7::3c5:28").unwrap(),
+            "2a09:bac5:55f9:25d7::/64"
+        );
+        assert_eq!(
+            canonical_ipv6_64("2a09:bac5:55f9:25d7::dead:beef/64").unwrap(),
+            "2a09:bac5:55f9:25d7::/64"
+        );
+    }
+
+    #[test]
+    fn rejects_non_64_and_garbage() {
+        assert!(canonical_ipv6_64("2a09:bac5::/48").is_err());
+        assert!(canonical_ipv6_64("203.0.113.7").is_err());
+        assert!(canonical_ipv6_64("fd00::1; rm -rf /").is_err());
+    }
+
+    #[test]
+    fn ipv6_64_of_extracts_prefix() {
+        assert_eq!(
+            ipv6_64_of("2a09:bac1:6520:8::2e4:47").as_deref(),
+            Some("2a09:bac1:6520:8::/64")
+        );
+        assert_eq!(ipv6_64_of(""), None);
+        assert_eq!(ipv6_64_of("203.0.113.7"), None);
+    }
+
+    #[test]
+    fn prune_drops_expired() {
+        let mut m = HashMap::from([("a".to_string(), 100i64), ("b".to_string(), 200i64)]);
+        prune_quarantine(&mut m, 150);
+        assert_eq!(m.len(), 1);
+        assert!(m.contains_key("b"));
+    }
 }
