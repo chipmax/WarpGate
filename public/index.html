@@ -1717,6 +1717,9 @@
           : c.health === 'unhealthy'
           ? `<span class="badge badge-unhealthy">不健康</span>`
           : `<span class="badge badge-unknown">未知</span>`;
+        const quarantineBadge = c.quarantined
+          ? ` <span class="badge badge-unhealthy" title="隔离至 ${c.quarantine_until ? new Date(c.quarantine_until*1000).toLocaleString() : ''}">已隔离</span>`
+          : '';
 
         let poolBadge;
         if (c.pool_status === 'in_use') {
@@ -1788,7 +1791,7 @@
             <div>${ipv4Cell}</div>
             <div>${modeCell}</div>
             <div>${cfCell}</div>
-            <div>${healthBadge}</div>
+            <div>${healthBadge}${quarantineBadge}</div>
             <div style="font-size:12px;color:var(--text-dim)">${sessionInfo}</div>
             <div>${credsCell}</div>
             <div class="row-actions">${actions}</div>
